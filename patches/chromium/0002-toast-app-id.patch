@@ -1,0 +1,25 @@
+--- a/chrome/browser/notifications/notification_platform_bridge_win.cc
++++ b/chrome/browser/notifications/notification_platform_bridge_win.cc
+@@ -5,6 +5,7 @@
+ #include "chrome/browser/notifications/notification_platform_bridge_win.h"
+ 
+ #include <objbase.h>
++#include <shobjidl.h>
+ 
+ #include <wrl/event.h>
+ 
+@@ -919,6 +920,14 @@
+   }
+ 
+   static std::wstring GetBrowserAppId() {
++    // Toasts carry the name and the icon of the shortcut whose
++    // AppUserModelID the host application has set for its own process.
++    wchar_t* own = nullptr;
++    if (SUCCEEDED(::GetCurrentProcessExplicitAppUserModelID(&own)) && own) {
++      std::wstring id(own);
++      ::CoTaskMemFree(own);
++      return id;
++    }
+     return ShellUtil::GetBrowserModelId(InstallUtil::IsPerUserInstall());
+   }
+ 

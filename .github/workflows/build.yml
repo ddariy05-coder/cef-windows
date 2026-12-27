@@ -1,0 +1,26 @@
+# Сборка движка. Только руками: сама по расписанию не запускается и ничего не публикует.
+name: Build
+on:
+  workflow_dispatch:
+    inputs:
+      platform: { description: Платформа, type: choice, options: [windows64, windowsarm64], default: windows64 }
+      gn_defines: { description: Добавка к настройкам сборки, default: '' }
+      clean: { description: Не брать готовые куски прошлой сборки, type: boolean, default: false }
+      resume_run: { description: Продолжить с прогона номер, default: '' }
+      resume_part: { description: 'Продолжить с части (01, 02, …)', default: '' }
+run-name: Движок ${{ inputs.platform }}
+concurrency: engine-${{ inputs.platform }}
+permissions:
+  contents: read
+  actions: write
+jobs:
+  engine:
+    uses: ./.github/workflows/part.yml
+    with:
+      platform: ${{ inputs.platform }}
+      runner: windows-2025
+      cef_version: 158.0.7+g8900448+chromium-158.0.8127.108
+      gn_defines: ${{ inputs.gn_defines }}
+      clean: ${{ inputs.clean }}
+      resume_run: ${{ inputs.resume_run }}
+      resume_part: ${{ inputs.resume_part }}
