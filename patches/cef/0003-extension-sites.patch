@@ -1,0 +1,257 @@
+diff --git a/libcef/browser/chrome/extensions/profile_extension_list.cc b/libcef/browser/chrome/extensions/profile_extension_list.cc
+--- a/libcef/browser/chrome/extensions/profile_extension_list.cc
++++ b/libcef/browser/chrome/extensions/profile_extension_list.cc
+@@ -4,7 +4,6 @@
+ 
+ #include "cef/libcef/browser/chrome/extensions/profile_extension_list.h"
+ 
+-#include <algorithm>
+ #include <memory>
+ #include <utility>
+ #include <vector>
+@@ -24,12 +23,14 @@
+ #include "components/prefs/pref_service.h"
+ #include "extensions/browser/extension_registrar.h"
+ #include "extensions/browser/extension_registry.h"
++#include "extensions/browser/permissions/permissions_updater.h"
+ #include "extensions/browser/uninstall_reason.h"
+ #include "extensions/browser/unloaded_extension_reason.h"
+ #include "extensions/browser/unpacked_installer.h"
+ #include "extensions/common/extension.h"
+ #include "extensions/common/file_util.h"
+ #include "extensions/common/mojom/manifest.mojom-shared.h"
++#include "extensions/common/url_pattern.h"
+ 
+ namespace cef {
+ 
+@@ -62,8 +63,38 @@ base::FilePath ResolvePath(const std::string& path) {
+   return base::MakeAbsoluteFilePath(file_path);
+ }
+ 
++extensions::URLPatternSet ReadBlockedHosts(Profile& profile,
++                                           const std::string& path) {
++  extensions::URLPatternSet result;
++  const base::ListValue* hosts =
++      profile.GetPrefs()
++          ->GetDict(prefs::kProfileExtensionBlockedHosts)
++          .FindList(path);
++  if (!hosts) {
++    return result;
++  }
++  for (const base::Value& host : *hosts) {
++    if (!host.is_string() || host.GetString().empty()) {
++      continue;
++    }
++    URLPattern pattern(URLPattern::SCHEME_HTTP | URLPattern::SCHEME_HTTPS);
++    pattern.SetScheme("*");
++    pattern.SetHost(host.GetString());
++    pattern.SetMatchSubdomains(true);
++    pattern.SetPath("/*");
++    result.AddPattern(pattern);
++  }
++  return result;
++}
++
+ }  // namespace
+ 
++ProfileExtensionList::Entry::Entry() = default;
++ProfileExtensionList::Entry::Entry(Entry&&) = default;
++ProfileExtensionList::Entry& ProfileExtensionList::Entry::operator=(Entry&&) =
++    default;
++ProfileExtensionList::Entry::~Entry() = default;
++
+ ProfileExtensionList::ProfileExtensionList(Profile* profile)
+     : profile_(profile) {
+   profile_observation_.Observe(profile);
+@@ -71,6 +102,10 @@ ProfileExtensionList::ProfileExtensionList(Profile* profile)
+   pref_change_registrar_.Add(prefs::kProfileExtensions,
+                              base::BindRepeating(&ProfileExtensionList::Update,
+                                                  base::Unretained(this)));
++  pref_change_registrar_.Add(
++      prefs::kProfileExtensionBlockedHosts,
++      base::BindRepeating(&ProfileExtensionList::UpdateBlockedHosts,
++                          base::Unretained(this)));
+ }
+ 
+ ProfileExtensionList::~ProfileExtensionList() = default;
+@@ -89,19 +124,38 @@ void ProfileExtensionList::Start(Profile* profile) {
+ }
+ 
+ // static
+-bool ProfileExtensionList::IsAllowed(Profile* profile,
+-                                     const extensions::Extension& extension) {
++const ProfileExtensionList::Entry* ProfileExtensionList::FindEnabled(
++    Profile* profile,
++    const extensions::Extension& extension) {
+   CEF_REQUIRE_UIT();
+   auto it = GetLists().find(profile);
+   if (it == GetLists().end()) {
+-    return false;
++    return nullptr;
+   }
+-  return std::ranges::any_of(it->second->entries_, [&](const auto& item) {
+-    const Entry& entry = item.second;
+-    return entry.enabled && !entry.path.empty() &&
+-           crx_file::id_util::MaybeNormalizePath(entry.path) ==
+-               crx_file::id_util::MaybeNormalizePath(extension.path());
+-  });
++  const base::FilePath path =
++      crx_file::id_util::MaybeNormalizePath(extension.path());
++  for (const auto& [key, entry] : it->second->entries_) {
++    if (entry.enabled && !entry.path.empty() &&
++        crx_file::id_util::MaybeNormalizePath(entry.path) == path) {
++      return &entry;
++    }
++  }
++  return nullptr;
++}
++
++// static
++bool ProfileExtensionList::IsAllowed(Profile* profile,
++                                     const extensions::Extension& extension) {
++  return FindEnabled(profile, extension) != nullptr;
++}
++
++// static
++const extensions::URLPatternSet& ProfileExtensionList::GetBlockedHosts(
++    Profile* profile,
++    const extensions::Extension& extension) {
++  static const base::NoDestructor<extensions::URLPatternSet> empty;
++  const Entry* entry = FindEnabled(profile, extension);
++  return entry ? entry->blocked_hosts : *empty;
+ }
+ 
+ void ProfileExtensionList::OnProfileWillBeDestroyed(Profile* profile) {
+@@ -136,6 +190,8 @@ void ProfileExtensionList::Update() {
+       continue;
+     }
+     if (enable) {
++      // Must be set before loading, see GetBlockedHosts().
++      entry.blocked_hosts = ReadBlockedHosts(*profile_, path);
+       entry.path = ResolvePath(path);
+       Load(entry);
+     } else {
+@@ -150,6 +206,23 @@ void ProfileExtensionList::Update() {
+   }
+ }
+ 
++void ProfileExtensionList::UpdateBlockedHosts() {
++  for (auto& [path, entry] : entries_) {
++    extensions::URLPatternSet hosts = ReadBlockedHosts(*profile_, path);
++    if (hosts == entry.blocked_hosts) {
++      continue;
++    }
++    entry.blocked_hosts = std::move(hosts);
++    const auto* extension =
++        extensions::ExtensionRegistry::Get(profile_)->GetInstalledExtension(
++            entry.id);
++    if (entry.enabled && extension) {
++      extensions::PermissionsUpdater(profile_).ApplyPolicyHostRestrictions(
++          *extension);
++    }
++  }
++}
++
+ void ProfileExtensionList::Load(Entry& entry) {
+   if (entry.path.empty()) {
+     LOG(ERROR) << "Extension directory does not exist";
+@@ -192,7 +265,10 @@ void ProfileExtensionList::Uninstall(Entry& entry) {
+     // Only installed extensions can be uninstalled. Listing the entry for the
+     // duration of this call passes the check in IsAllowed().
+     const std::string key = entry.path.AsUTF8Unsafe();
+-    Load(entries_[key] = entry);
++    Entry& listed = entries_[key];
++    listed.path = entry.path;
++    listed.id = entry.id;
++    Load(listed);
+     entries_.erase(key);
+   }
+   if (registry->GetInstalledExtension(entry.id)) {
+diff --git a/libcef/browser/chrome/extensions/profile_extension_list.h b/libcef/browser/chrome/extensions/profile_extension_list.h
+--- a/libcef/browser/chrome/extensions/profile_extension_list.h
++++ b/libcef/browser/chrome/extensions/profile_extension_list.h
+@@ -15,6 +15,7 @@
+ #include "chrome/browser/profiles/profile.h"
+ #include "chrome/browser/profiles/profile_observer.h"
+ #include "components/prefs/pref_change_registrar.h"
++#include "extensions/common/url_pattern_set.h"
+ 
+ namespace extensions {
+ class Extension;
+@@ -34,6 +35,13 @@ namespace cef {
+ // To load a newer version from the same directory set the entry to false,
+ // replace the files, then set it to true.
+ //
++// The cef::prefs::kProfileExtensionBlockedHosts preference maps the same path
++// to a list of hosts, e.g. "example.com". The extension can't access pages of
++// these hosts and their subdomains, and its network rules don't apply to
++// requests that those pages make. Frames of other hosts inside of those pages
++// are not covered. This uses the mechanism of the runtime_blocked_hosts
++// enterprise policy. Pages that are already open must be reloaded.
++//
+ // Changes are applied immediately. The preference is stored in the profile, so
+ // extensions are also loaded when the profile is next opened. All methods must
+ // be called on the UI thread.
+@@ -52,21 +60,36 @@ class ProfileExtensionList : public ProfileObserver {
+   static bool IsAllowed(Profile* profile,
+                         const extensions::Extension& extension);
+ 
++  // Returns the hosts that |extension| can't access in |profile|.
++  static const extensions::URLPatternSet& GetBlockedHosts(
++      Profile* profile,
++      const extensions::Extension& extension);
++
+   // ProfileObserver:
+   void OnProfileWillBeDestroyed(Profile* profile) override;
+ 
+  private:
+   struct Entry {
++    Entry();
++    Entry(Entry&&);
++    Entry& operator=(Entry&&);
++    ~Entry();
++
+     bool enabled = false;
+     // Absolute path without symbolic links, or empty if it doesn't exist.
+     base::FilePath path;
+     // Empty until known, see ResolveId().
+     std::string id;
++    extensions::URLPatternSet blocked_hosts;
+   };
+ 
+   explicit ProfileExtensionList(Profile* profile);
+ 
++  static const Entry* FindEnabled(Profile* profile,
++                                  const extensions::Extension& extension);
++
+   void Update();
++  void UpdateBlockedHosts();
+   void Load(Entry& entry);
+   void Unload(Entry& entry);
+   void Uninstall(Entry& entry);
+diff --git a/libcef/browser/prefs/browser_prefs.cc b/libcef/browser/prefs/browser_prefs.cc
+--- a/libcef/browser/prefs/browser_prefs.cc
++++ b/libcef/browser/prefs/browser_prefs.cc
+@@ -51,6 +51,7 @@ void RegisterProfilePrefs(PrefRegistrySimple* registry) {
+   registry->RegisterBooleanPref(cef::prefs::kEnableStorageNotificationService,
+                                 true);
+   registry->RegisterDictionaryPref(cef::prefs::kProfileExtensions);
++  registry->RegisterDictionaryPref(cef::prefs::kProfileExtensionBlockedHosts);
+ 
+   pref_registrar::RegisterCustomPrefs(CEF_PREFERENCES_TYPE_REQUEST_CONTEXT,
+                                       registry);
+diff --git a/libcef/browser/prefs/pref_names.h b/libcef/browser/prefs/pref_names.h
+--- a/libcef/browser/prefs/pref_names.h
++++ b/libcef/browser/prefs/pref_names.h
+@@ -17,6 +17,11 @@ inline constexpr char kEnableStorageNotificationService[] =
+ // See cef::ProfileExtensionList.
+ inline constexpr char kProfileExtensions[] = "cef.profile_extensions";
+ 
++// Dictionary that maps the same directories to a list of hosts that the
++// extension can't access. See cef::ProfileExtensionList.
++inline constexpr char kProfileExtensionBlockedHosts[] =
++    "cef.profile_extension_blocked_hosts";
++
+ }  // namespace cef::prefs
+ 
+ #endif  // CEF_LIBCEF_BROWSER_PREFS_PREF_NAMES_H_

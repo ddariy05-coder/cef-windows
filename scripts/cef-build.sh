@@ -138,7 +138,7 @@ toolchain_key() {
   local sysroots="$SRC/build/linux/sysroot_scripts/sysroots.json" patch
   echo "branch $CEF_BRANCH"
   echo "gn_defines $(gn_defines)"
-  for patch in "$ROOT"/patches/chromium/*.patch "$ROOT"/patches/cef/*.patch; do
+  for patch in "$ROOT"/patches/chromium/*.patch "$ROOT"/patches/cef/*.patch "$ROOT"/patches/chromium-after-cef/*.patch; do
     [[ -f "$patch" ]] || continue
     echo "patch $(basename "$patch") $(sha256 < "$patch" | cut -d' ' -f1)"
   done
@@ -340,6 +340,8 @@ fetch() {
     cd "$SRC/cef" &&
     env GN_DEFINES="$(gn_defines)" GN_OUT_CONFIGS="$OUT_CONFIG" "$ARCH_ENV=1" "$PY" tools/gclient_hook.py
   )
+  # Свои правки CEF накладывает в gclient_hook.py, а эти меняют те же файлы, поэтому идут после.
+  apply_patch_series "$SRC" "$ROOT/patches/chromium-after-cef"
   cat "$OUT/args.gn"
   grep -q 'proprietary_codecs *= *true' "$OUT/args.gn" || fail "args.gn missing proprietary_codecs = true"
   grep -q 'ffmpeg_branding *= *"Chromium"' "$OUT/args.gn" || fail "args.gn missing ffmpeg_branding = \"Chromium\""
@@ -401,7 +403,7 @@ check() {
   while read -r file; do
     targets+=("../../$file^")
   done < <(
-    sed -n 's|^+++ b/\(.*\.cc\)$|\1|p' "$ROOT"/patches/chromium/*.patch | grep -v mac
+    sed -n 's|^+++ b/\(.*\.cc\)$|\1|p' "$ROOT"/patches/chromium/*.patch "$ROOT"/patches/chromium-after-cef/*.patch | grep -v mac
     sed -n 's|^+++ b/\(.*\.cc\)$|cef/\1|p' "$ROOT"/patches/cef/*.patch
   )
   (( ${#targets[@]} > 0 )) || fail "No patched sources found."
