@@ -1,0 +1,35 @@
+diff --git a/chrome/browser/extensions/extension_service.cc b/chrome/browser/extensions/extension_service.cc
+--- a/chrome/browser/extensions/extension_service.cc
++++ b/chrome/browser/extensions/extension_service.cc
+@@ -37,6 +37,7 @@
+ #include "build/branding_buildflags.h"
+ #include "build/build_config.h"
+ #include "build/chromeos_buildflags.h"
++#include "cef/libcef/features/features.h"
+ #include "chrome/browser/browser_process.h"
+ #include "chrome/browser/extensions/chrome_extension_registrar_delegate.h"
+ #include "chrome/browser/extensions/component_loader.h"
+@@ -133,6 +134,10 @@
+ #include "chrome/browser/upgrade_detector/upgrade_detector.h"
+ #endif
+ 
++#if BUILDFLAG(ENABLE_CEF)
++#include "cef/libcef/browser/chrome/extensions/profile_extension_list.h"
++#endif
++
+ static_assert(BUILDFLAG(ENABLE_EXTENSIONS_CORE));
+ 
+ using content::BrowserContext;
+@@ -379,7 +384,12 @@ void ExtensionService::Init() {
+ 
+   LoadExtensionsFromCommandLineFlag(switches::kDisableExtensionsExcept);
+   if (load_command_line_extensions) {
++#if BUILDFLAG(ENABLE_CEF)
++    // Replaces --load-extension, which applies to all profiles.
++    cef::ProfileExtensionList::Start(profile_);
++#else
+     LoadExtensionsFromCommandLineFlag(switches::kLoadExtension);
++#endif
+   }
+   EnabledReloadableExtensions();
+   delayed_install_manager_->FinishInstallationsDelayedByShutdown();

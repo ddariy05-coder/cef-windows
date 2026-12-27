@@ -1,0 +1,104 @@
+diff --git a/chrome/browser/extensions/chrome_extension_registrar_delegate.cc b/chrome/browser/extensions/chrome_extension_registrar_delegate.cc
+--- a/chrome/browser/extensions/chrome_extension_registrar_delegate.cc
++++ b/chrome/browser/extensions/chrome_extension_registrar_delegate.cc
+@@ -13,6 +13,7 @@
+ #include "base/metrics/histogram_functions.h"
+ #include "base/metrics/histogram_macros.h"
+ #include "base/notimplemented.h"
++#include "cef/libcef/features/features.h"
+ #include "chrome/browser/extensions/component_loader.h"
+ #include "chrome/browser/extensions/corrupted_extension_reinstaller.h"
+ #include "chrome/browser/extensions/data_deleter.h"
+@@ -55,6 +56,10 @@
+ #include "extensions/common/permissions/permission_set.h"
+ #include "extensions/common/permissions/permissions_data.h"
+ 
++#if BUILDFLAG(ENABLE_CEF)
++#include "cef/libcef/browser/chrome/extensions/profile_extension_list.h"
++#endif
++
+ #if BUILDFLAG(IS_CHROMEOS)
+ #include "chrome/browser/ash/fileapi/file_system_backend.h"
+ #include "content/public/browser/storage_partition.h"
+@@ -116,6 +121,18 @@ void ChromeExtensionRegistrarDelegate::Shutdown() {
+   component_loader_ = nullptr;
+ }
+ 
++bool ChromeExtensionRegistrarDelegate::CanAddExtension(
++    const Extension* extension) {
++#if BUILDFLAG(ENABLE_CEF)
++  // Everything except the built-in extensions (e.g. the PDF viewer) must be
++  // listed for this exact profile. Unknown profiles have no list.
++  return Manifest::IsComponentLocation(extension->location()) ||
++         cef::ProfileExtensionList::IsAllowed(profile_, *extension);
++#else
++  return true;
++#endif
++}
++
+ void ChromeExtensionRegistrarDelegate::PreAddExtension(
+     const Extension* extension,
+     const Extension* old_extension) {
+diff --git a/chrome/browser/extensions/chrome_extension_registrar_delegate.h b/chrome/browser/extensions/chrome_extension_registrar_delegate.h
+--- a/chrome/browser/extensions/chrome_extension_registrar_delegate.h
++++ b/chrome/browser/extensions/chrome_extension_registrar_delegate.h
+@@ -42,6 +42,7 @@ class ChromeExtensionRegistrarDelegate : public ExtensionRegistrar::Delegate {
+   void Shutdown();
+ 
+   // ExtensionRegistrar::Delegate:
++  bool CanAddExtension(const Extension* extension) override;
+   void PreAddExtension(const Extension* extension,
+                        const Extension* old_extension) override;
+   void OnAddNewOrUpdatedExtension(const Extension* extension) override;
+diff --git a/extensions/browser/extension_registrar.cc b/extensions/browser/extension_registrar.cc
+--- a/extensions/browser/extension_registrar.cc
++++ b/extensions/browser/extension_registrar.cc
+@@ -79,6 +79,10 @@ base::flat_set<int> ExtensionRegistrar::Delegate::GetDisableReasonsOnInstalled(
+   return {};
+ }
+ 
++bool ExtensionRegistrar::Delegate::CanAddExtension(const Extension* extension) {
++  return true;
++}
++
+ ExtensionRegistrar::ExtensionRegistrar(content::BrowserContext* browser_context)
+     : browser_context_(browser_context),
+       extension_system_(ExtensionSystem::Get(browser_context)),
+@@ -1406,7 +1410,7 @@ bool ExtensionRegistrar::CanAddExtension(const Extension* extension) const {
+       !disable_flag_exempted_extensions_.contains(extension->id())) {
+     return false;
+   }
+-  return true;
++  return delegate_ && delegate_->CanAddExtension(extension);
+ }
+ 
+ bool ExtensionRegistrar::ShouldBlockExtension(
+diff --git a/extensions/browser/extension_registrar.h b/extensions/browser/extension_registrar.h
+--- a/extensions/browser/extension_registrar.h
++++ b/extensions/browser/extension_registrar.h
+@@ -64,6 +64,10 @@ class ExtensionRegistrar : public KeyedService,
+ 
+     virtual ~Delegate() = default;
+ 
++    // Returns false if `extension` must not be added in any state. Applies to
++    // all sources, e.g. preferences, the command line and DevTools.
++    virtual bool CanAddExtension(const Extension* extension);
++
+     // Called before `extension` is added. `old_extension` is the extension
+     // being replaced, in the case of a reload or upgrade.
+     virtual void PreAddExtension(const Extension* extension,
+diff --git a/extensions/browser/extension_util.cc b/extensions/browser/extension_util.cc
+--- a/extensions/browser/extension_util.cc
++++ b/extensions/browser/extension_util.cc
+@@ -101,8 +101,9 @@ bool IsIncognitoEnabledForIdAndContext(const ExtensionId& extension_id,
+   }
+ #endif
+ 
+-  // The ultimate fallback database check.
+-  return ExtensionPrefs::Get(context)->IsIncognitoEnabled(extension_id);
++  // Only built-in extensions, which are handled by the callers, can access
++  // off-the-record contexts. The preference is ignored on purpose.
++  return false;
+ }
+ 
+ }  // namespace

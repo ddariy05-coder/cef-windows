@@ -1,0 +1,947 @@
+diff --git a/BUILD.gn b/BUILD.gn
+--- a/BUILD.gn
++++ b/BUILD.gn
+@@ -607,6 +607,8 @@ source_set("libcef_static") {
+     "libcef/browser/chrome/chrome_startup_browser_creator.cc",
+     "libcef/browser/chrome/chrome_startup_browser_creator.h",
+     "libcef/browser/chrome/chrome_web_contents_view_delegate_cef.h",
++    "libcef/browser/chrome/extensions/alloy_extension_window.cc",
++    "libcef/browser/chrome/extensions/alloy_extension_window.h",
+     "libcef/browser/chrome/extensions/chrome_extension_util.cc",
+     "libcef/browser/chrome/extensions/chrome_extension_util.h",
+     "libcef/browser/chrome/extensions/chrome_mime_handler_view_guest_delegate_cef.cc",
+diff --git a/libcef/browser/alloy/alloy_browser_host_impl.cc b/libcef/browser/alloy/alloy_browser_host_impl.cc
+--- a/libcef/browser/alloy/alloy_browser_host_impl.cc
++++ b/libcef/browser/alloy/alloy_browser_host_impl.cc
+@@ -20,6 +20,7 @@
+ #include "cef/libcef/browser/browser_info.h"
+ #include "cef/libcef/browser/browser_info_manager.h"
+ #include "cef/libcef/browser/browser_platform_delegate.h"
++#include "cef/libcef/browser/chrome/extensions/alloy_extension_window.h"
+ #include "cef/libcef/browser/context.h"
+ #include "cef/libcef/browser/hang_monitor.h"
+ #include "cef/libcef/browser/media_access_query.h"
+@@ -221,6 +222,11 @@ CefRefPtr<AlloyBrowserHostImpl> AlloyBrowserHostImpl::CreateInternal(
+   // CefBrowserViewDelegate::OnBrowserCreated().
+   browser->platform_delegate_->NotifyBrowserCreated();
+ 
++  // 4. Present the browser to extensions, if the client asked for it. The
++  // WebContents is nullptr if the client already closed the browser.
++  cef::AlloyExtensionWindow::MaybeAddTab(browser->web_contents(),
++                                         browser_info->extra_info());
++
+   return browser;
+ }
+ 
+@@ -566,6 +572,10 @@ void AlloyBrowserHostImpl::OnSetFocus(cef_focus_source_t source) {
+     return;
+   }
+ 
++  if (source == FOCUS_SOURCE_SYSTEM) {
++    cef::AlloyExtensionWindow::OnClientFocused(web_contents());
++  }
++
+   if (platform_delegate_) {
+     platform_delegate_->SetFocus(true);
+   }
+diff --git a/libcef/browser/chrome/extensions/alloy_extension_window.cc b/libcef/browser/chrome/extensions/alloy_extension_window.cc
+new file mode 100644
+--- /dev/null
++++ b/libcef/browser/chrome/extensions/alloy_extension_window.cc
+@@ -0,0 +1,715 @@
++// Copyright 2026 The Chromium Embedded Framework Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "cef/libcef/browser/chrome/extensions/alloy_extension_window.h"
++
++#include <algorithm>
++#include <map>
++#include <optional>
++#include <set>
++#include <utility>
++
++#include "base/callback_list.h"
++#include "base/functional/bind.h"
++#include "base/functional/callback_helpers.h"
++#include "base/memory/ptr_util.h"
++#include "base/no_destructor.h"
++#include "base/observer_list.h"
++#include "base/task/sequenced_task_runner.h"
++#include "base/time/time.h"
++#include "cef/include/cef_client.h"
++#include "cef/libcef/browser/alloy/alloy_browser_host_impl.h"
++#include "cef/libcef/browser/thread_util.h"
++#include "chrome/browser/extensions/extension_tab_util.h"
++#include "chrome/browser/extensions/window_controller_list.h"
++#include "chrome/browser/tab_list/tab_list_interface.h"
++#include "chrome/browser/tab_list/tab_list_interface_observer.h"
++#include "chrome/browser/tab_list/tab_removed_reason.h"
++#include "chrome/common/extensions/api/tabs.h"
++#include "components/sessions/content/session_tab_helper.h"
++#include "components/split_tabs/split_tab_visual_data.h"
++#include "components/tab_groups/tab_group_visual_data.h"
++#include "components/tabs/public/tab_interface.h"
++#include "content/public/browser/navigation_controller.h"
++#include "content/public/browser/navigation_entry.h"
++#include "content/public/browser/render_widget_host_view.h"
++#include "content/public/browser/web_contents.h"
++#include "content/public/browser/web_contents_observer.h"
++#include "extensions/common/extension.h"
++#include "ui/base/mojom/window_show_state.mojom.h"
++#include "ui/gfx/geometry/rect.h"
++#include "ui/gfx/range/range.h"
++
++namespace cef {
++
++namespace {
++
++// The |extra_info| key that marks a browser as a tab.
++constexpr char kExtensionTabKey[] = "extension_tab";
++
++// How long to wait for the client to create a requested tab.
++constexpr base::TimeDelta kOpenTabTimeout = base::Seconds(5);
++
++using WindowMap = std::map<Profile*, std::unique_ptr<AlloyExtensionWindow>>;
++
++WindowMap& GetWindows() {
++  static base::NoDestructor<WindowMap> windows;
++  return *windows;
++}
++
++// Offers the request to the client only. Unlike WebContentsDelegate's
++// OpenURLFromTab this never falls back to navigating the source browser.
++bool OfferToClient(content::WebContents* source,
++                   const GURL& url,
++                   cef_window_open_disposition_t disposition) {
++  auto browser = AlloyBrowserHostImpl::GetBrowserForContents(source);
++  if (!browser) {
++    return false;
++  }
++  auto client = browser->GetClient();
++  auto handler = client ? client->GetRequestHandler() : nullptr;
++  // The call comes from an API that the extension was given access to, so it is
++  // treated the same as a user gesture.
++  return handler && handler->OnOpenURLFromTab(
++                        browser.get(), browser->GetMainFrame(), url.spec(),
++                        disposition, /*user_gesture=*/true);
++}
++
++}  // namespace
++
++// Tracks one listed browser.
++class AlloyExtensionWindow::Tab : public content::WebContentsObserver {
++ public:
++  Tab(AlloyExtensionWindow* window,
++      content::WebContents* contents,
++      tabs::TabInterface* tab)
++      : content::WebContentsObserver(contents), window_(window), tab_(tab) {
++    // Executed before anything that belongs to the tab is destroyed.
++    detach_subscription_ = tab->RegisterWillDetach(
++        base::BindRepeating(&Tab::OnWillDetach, base::Unretained(this)));
++  }
++
++  tabs::TabInterface* tab() const { return tab_; }
++
++  // Called when the tab is removed from |window_|, which may be followed by the
++  // destruction of either object before this one is deleted.
++  void Detach() {
++    window_ = nullptr;
++    tab_ = nullptr;
++    Observe(nullptr);
++  }
++
++  bool visible() const {
++    return web_contents()->GetVisibility() == content::Visibility::VISIBLE;
++  }
++
++  // content::WebContentsObserver:
++  void OnVisibilityChanged(content::Visibility visibility) override {
++    window_->OnTabVisibilityChanged(this,
++                                    visibility == content::Visibility::VISIBLE);
++  }
++  void OnWebContentsFocused(content::RenderWidgetHost* host) override {
++    window_->SetActiveTab(this);
++  }
++
++ private:
++  void OnWillDetach(tabs::TabInterface* tab,
++                    tabs::TabInterface::DetachReason reason) {
++    // The tab must not be reachable after this method returns, but this object
++    // can't be deleted while it is being called. RemoveTab() therefore unlists
++    // this object immediately and deletes it later.
++    if (window_) {
++      window_->RemoveTab(this);
++    }
++  }
++
++  raw_ptr<AlloyExtensionWindow> window_;
++  raw_ptr<tabs::TabInterface> tab_;
++  base::CallbackListSubscription detach_subscription_;
++};
++
++struct AlloyExtensionWindow::PendingOpen {
++  int id;
++  GURL url;
++  OpenTabCallback callback;
++};
++
++// Read-only list of the tabs in the window. Operations that have no equivalent
++// for Alloy style browsers do nothing.
++class AlloyExtensionWindow::TabList : public TabListInterface {
++ public:
++  explicit TabList(AlloyExtensionWindow* window) : window_(window) {}
++  ~TabList() override {
++    for (auto& observer : observers_) {
++      observer.OnTabListDestroyed(*this);
++    }
++  }
++
++  void NotifyAdded(tabs::TabInterface* tab, int index) {
++    for (auto& observer : observers_) {
++      observer.OnTabAdded(*this, tab, index);
++    }
++  }
++  void NotifyActive(tabs::TabInterface* tab) {
++    const std::set<tabs::TabInterface*> highlighted = {tab};
++    for (auto& observer : observers_) {
++      observer.OnActiveTabChanged(*this, tab);
++      observer.OnHighlightedTabsChanged(*this, highlighted);
++    }
++  }
++  void NotifyRemoved(tabs::TabInterface* tab) {
++    for (auto& observer : observers_) {
++      observer.OnTabRemoved(*this, tab, TabRemovedReason::kDeleted);
++    }
++  }
++
++  // TabListInterface:
++  void AddTabListInterfaceObserver(
++      TabListInterfaceObserver* observer) override {
++    observers_.AddObserver(observer);
++  }
++  void RemoveTabListInterfaceObserver(
++      TabListInterfaceObserver* observer) override {
++    observers_.RemoveObserver(observer);
++  }
++  int GetTabCount() const override { return window_->GetTabCount(); }
++  int GetActiveIndex() const override {
++    return window_->GetIndexOf(window_->GetActiveTab());
++  }
++  tabs::TabInterface* GetActiveTab() override {
++    return window_->active_tab_ ? window_->active_tab_->tab() : nullptr;
++  }
++  void ActivateTab(tabs::TabHandle tab) override {
++    if (tabs::TabInterface* target = Find(tab)) {
++      window_->RequestActivate(target->GetContents());
++    }
++  }
++  tabs::TabInterface* OpenTab(const GURL& url,
++                              int index,
++                              bool foreground) override {
++    window_->OpenTab(url, foreground, base::DoNothing());
++    return nullptr;
++  }
++  void SetOpenerForTab(tabs::TabHandle target,
++                       tabs::TabHandle opener) override {}
++  tabs::TabInterface* GetOpenerForTab(tabs::TabHandle target) override {
++    return nullptr;
++  }
++  tabs::TabInterface* InsertWebContentsAt(
++      int index,
++      std::unique_ptr<content::WebContents> web_contents,
++      bool should_pin,
++      std::optional<tab_groups::TabGroupId> group) override {
++    return nullptr;
++  }
++  content::WebContents* DiscardTab(tabs::TabHandle tab) override {
++    return nullptr;
++  }
++  tabs::TabInterface* DuplicateTab(tabs::TabHandle tab) override {
++    return nullptr;
++  }
++  tabs::TabInterface* GetTab(int index) override {
++    return index >= 0 && index < GetTabCount() ? window_->tabs_[index]->tab()
++                                               : nullptr;
++  }
++  int GetIndexOfTab(tabs::TabHandle tab) override {
++    tabs::TabInterface* target = Find(tab);
++    return target ? window_->GetIndexOf(target->GetContents()) : -1;
++  }
++  void HighlightTabs(tabs::TabHandle tab_to_activate,
++                     const std::set<tabs::TabHandle>& tabs) override {}
++  void MoveTab(tabs::TabHandle tab, int index) override {}
++  void CloseTab(tabs::TabHandle tab) override {
++    if (tabs::TabInterface* target = Find(tab)) {
++      target->Close();
++    }
++  }
++  std::unique_ptr<content::WebContents> DetachWebContents(
++      tabs::TabHandle tab) override {
++    return nullptr;
++  }
++  std::vector<tabs::TabInterface*> GetAllTabs() override {
++    std::vector<tabs::TabInterface*> result;
++    for (const auto& tab : window_->tabs_) {
++      result.push_back(tab->tab());
++    }
++    return result;
++  }
++  void PinTab(tabs::TabHandle tab) override {}
++  void UnpinTab(tabs::TabHandle tab) override {}
++  bool ContainsTabGroup(tab_groups::TabGroupId group_id) override {
++    return false;
++  }
++  std::vector<tab_groups::TabGroupId> ListTabGroups() override { return {}; }
++  std::set<split_tabs::SplitTabId> ListSplits() override { return {}; }
++  std::optional<tab_groups::TabGroupVisualData> GetTabGroupVisualData(
++      tab_groups::TabGroupId group_id) override {
++    return std::nullopt;
++  }
++  std::optional<split_tabs::SplitTabVisualData> GetSplitTabVisualData(
++      split_tabs::SplitTabId split_id) override {
++    return std::nullopt;
++  }
++  gfx::Range GetTabGroupTabIndices(tab_groups::TabGroupId group_id) override {
++    return gfx::Range();
++  }
++  std::optional<tab_groups::TabGroupId> CreateTabGroup(
++      const std::vector<tabs::TabHandle>& tabs) override {
++    return std::nullopt;
++  }
++  std::optional<split_tabs::SplitTabId> CreateSplit(
++      const std::vector<tabs::TabHandle>& tabs,
++      const split_tabs::SplitTabVisualData& visual_data) override {
++    return std::nullopt;
++  }
++  void SetTabGroupVisualData(
++      tab_groups::TabGroupId group_id,
++      const tab_groups::TabGroupVisualData& visual_data) override {}
++  std::optional<tab_groups::TabGroupId> AddTabsToGroup(
++      std::optional<tab_groups::TabGroupId> group_id,
++      const std::set<tabs::TabHandle>& tabs) override {
++    return std::nullopt;
++  }
++  void Ungroup(const std::set<tabs::TabHandle>& tabs) override {}
++  void Unsplit(split_tabs::SplitTabId split_id) override {}
++  void MoveGroupTo(tab_groups::TabGroupId group_id, int index) override {}
++  void MoveTabToWindow(tabs::TabHandle tab,
++                       SessionID destination_window_id,
++                       int destination_index) override {}
++  bool MoveTabGroupToWindow(tab_groups::TabGroupId group_id,
++                            SessionID destination_window_id,
++                            int destination_index) override {
++    return false;
++  }
++  bool IsThisTabListEditable() override { return false; }
++  bool IsClosingAllTabs() override { return false; }
++
++ private:
++  tabs::TabInterface* Find(tabs::TabHandle handle) {
++    for (const auto& tab : window_->tabs_) {
++      if (tab->tab()->GetHandle() == handle) {
++        return tab->tab();
++      }
++    }
++    return nullptr;
++  }
++
++  const raw_ptr<AlloyExtensionWindow> window_;
++  base::ObserverList<TabListInterfaceObserver> observers_;
++};
++
++AlloyExtensionWindow::AlloyExtensionWindow(Profile* profile)
++    : extensions::WindowController(this, profile),
++      session_id_(SessionID::NewUnique()),
++      tab_list_(std::make_unique<TabList>(this)) {
++  profile_observation_.Observe(profile);
++}
++
++AlloyExtensionWindow::~AlloyExtensionWindow() {
++  // Unlisted first so that no observer can reach a partially destroyed window.
++  extensions::WindowControllerList::GetInstance()->RemoveExtensionWindow(this);
++  tab_list_.reset();
++  active_tab_ = nullptr;
++}
++
++// static
++AlloyExtensionWindow* AlloyExtensionWindow::GetOrCreateForProfile(
++    Profile* profile) {
++  CEF_REQUIRE_UIT();
++  if (!profile || profile->IsOffTheRecord()) {
++    return nullptr;
++  }
++  auto& window = GetWindows()[profile];
++  if (!window) {
++    window = base::WrapUnique(new AlloyExtensionWindow(profile));
++  }
++  return window.get();
++}
++
++// static
++AlloyExtensionWindow* AlloyExtensionWindow::GetForProfile(Profile* profile) {
++  CEF_REQUIRE_UIT();
++  auto it = GetWindows().find(profile);
++  return it != GetWindows().end() && it->second->GetTabCount() > 0
++             ? it->second.get()
++             : nullptr;
++}
++
++// static
++AlloyExtensionWindow* AlloyExtensionWindow::From(
++    extensions::WindowController* controller) {
++  CEF_REQUIRE_UIT();
++  for (const auto& [profile, window] : GetWindows()) {
++    if (window.get() == controller) {
++      return window.get();
++    }
++  }
++  return nullptr;
++}
++
++// static
++AlloyExtensionWindow* AlloyExtensionWindow::FromContents(
++    content::WebContents* contents) {
++  CEF_REQUIRE_UIT();
++  if (!contents) {
++    return nullptr;
++  }
++  auto it = GetWindows().find(
++      Profile::FromBrowserContext(contents->GetBrowserContext()));
++  return it != GetWindows().end() && it->second->GetIndexOf(contents) >= 0
++             ? it->second.get()
++             : nullptr;
++}
++
++// static
++bool AlloyExtensionWindow::IsTabActive(tabs::TabInterface* tab) {
++  auto* window = FromContents(tab->GetContents());
++  return window ? window->GetActiveTab() == tab->GetContents()
++                : tab->IsActivated();
++}
++
++// static
++void AlloyExtensionWindow::MaybeAddTab(
++    content::WebContents* contents,
++    CefRefPtr<CefDictionaryValue> extra_info) {
++  CEF_REQUIRE_UIT();
++  if (!contents || !extra_info || !extra_info->GetBool(kExtensionTabKey)) {
++    return;
++  }
++  if (auto* window = GetOrCreateForProfile(
++          Profile::FromBrowserContext(contents->GetBrowserContext()))) {
++    window->AddTab(contents);
++  }
++}
++
++// static
++void AlloyExtensionWindow::OnClientFocused(content::WebContents* contents) {
++  if (auto* window = FromContents(contents)) {
++    window->SetActiveTab(window->tabs_[window->GetIndexOf(contents)].get());
++  }
++}
++
++TabListInterface* AlloyExtensionWindow::tab_list() {
++  return tab_list_.get();
++}
++
++int AlloyExtensionWindow::GetIndexOf(
++    const content::WebContents* contents) const {
++  for (size_t i = 0; contents && i < tabs_.size(); ++i) {
++    if (tabs_[i]->web_contents() == contents) {
++      return static_cast<int>(i);
++    }
++  }
++  return -1;
++}
++
++bool AlloyExtensionWindow::OpenTab(const GURL& url,
++                                   bool foreground,
++                                   OpenTabCallback callback) {
++  content::WebContents* source = GetActiveTab();
++  if (!source) {
++    return false;
++  }
++
++  // The client may create the tab before OnOpenURLFromTab returns.
++  const int id = next_pending_id_++;
++  pending_opens_.push_back({id, url, std::move(callback)});
++
++  // |this| may be deleted by the client.
++  auto weak_this = weak_ptr_factory_.GetWeakPtr();
++  const bool handled = OfferToClient(
++      source, url,
++      foreground ? CEF_WOD_NEW_FOREGROUND_TAB : CEF_WOD_NEW_BACKGROUND_TAB);
++  if (!weak_this) {
++    return false;
++  }
++  if (!handled) {
++    std::erase_if(pending_opens_,
++                  [id](const PendingOpen& open) { return open.id == id; });
++    return false;
++  }
++
++  base::SequencedTaskRunner::GetCurrentDefault()->PostDelayedTask(
++      FROM_HERE,
++      base::BindOnce(&AlloyExtensionWindow::OnPendingOpenTimeout, weak_this,
++                     id),
++      kOpenTabTimeout);
++  return true;
++}
++
++bool AlloyExtensionWindow::RequestActivate(content::WebContents* contents) {
++  if (GetIndexOf(contents) < 0) {
++    return false;
++  }
++  if (contents == GetActiveTab()) {
++    return true;
++  }
++  return OfferToClient(contents, contents->GetVisibleURL(),
++                       CEF_WOD_SWITCH_TO_TAB);
++}
++
++int AlloyExtensionWindow::GetWindowId() const {
++  return static_cast<int>(session_id_.id());
++}
++
++std::string AlloyExtensionWindow::GetWindowTypeText() const {
++  return extensions::api::tabs::ToString(
++      extensions::api::tabs::WindowType::kNormal);
++}
++
++void AlloyExtensionWindow::SetFullscreenMode(bool is_fullscreen,
++                                             const GURL& extension_url) const {}
++
++content::WebContents* AlloyExtensionWindow::GetActiveTab() const {
++  return active_tab_ ? active_tab_->web_contents() : nullptr;
++}
++
++int AlloyExtensionWindow::GetTabCount() const {
++  return static_cast<int>(tabs_.size());
++}
++
++content::WebContents* AlloyExtensionWindow::GetWebContentsAt(int i) const {
++  return i >= 0 && i < GetTabCount() ? tabs_[i]->web_contents() : nullptr;
++}
++
++bool AlloyExtensionWindow::IsVisibleToTabsAPIForExtension(
++    const extensions::Extension* extension,
++    bool include_dev_tools_windows) const {
++  return !extension || !extension->is_platform_app();
++}
++
++base::DictValue AlloyExtensionWindow::CreateWindowValueForExtension(
++    const extensions::Extension* extension,
++    PopulateTabBehavior populate_tab_behavior,
++    extensions::mojom::ContextType context) const {
++  const gfx::Rect bounds = GetBounds();
++  base::DictValue dict;
++  dict.Set("id", GetWindowId());
++  dict.Set("type", GetWindowTypeText());
++  dict.Set("focused", IsActive());
++  dict.Set("incognito", false);
++  dict.Set("alwaysOnTop", false);
++  dict.Set("state", "normal");
++  dict.Set("left", bounds.x());
++  dict.Set("top", bounds.y());
++  dict.Set("width", bounds.width());
++  dict.Set("height", bounds.height());
++  if (populate_tab_behavior == kPopulateTabs) {
++    dict.Set(extensions::ExtensionTabUtil::kTabsKey,
++             CreateTabList(extension, context));
++  }
++  return dict;
++}
++
++base::ListValue AlloyExtensionWindow::CreateTabList(
++    const extensions::Extension* extension,
++    extensions::mojom::ContextType context) const {
++  using extensions::ExtensionTabUtil;
++  base::ListValue list;
++  for (int i = 0; i < GetTabCount(); ++i) {
++    content::WebContents* contents = GetWebContentsAt(i);
++    list.Append(
++        ExtensionTabUtil::CreateTabObject(
++            contents,
++            ExtensionTabUtil::GetScrubTabBehavior(extension, context, contents),
++            extension, tab_list_.get(), i)
++            .ToValue());
++  }
++  return list;
++}
++
++bool AlloyExtensionWindow::OpenOptionsPage(
++    const extensions::Extension* extension,
++    const GURL& url,
++    bool open_in_tab) {
++  return OpenTab(url, /*foreground=*/true, base::DoNothing());
++}
++
++bool AlloyExtensionWindow::IsActive() const {
++  content::WebContents* contents = GetActiveTab();
++  content::RenderWidgetHostView* view =
++      contents ? contents->GetRenderWidgetHostView() : nullptr;
++  return view && view->HasFocus();
++}
++
++bool AlloyExtensionWindow::IsMaximized() const {
++  return false;
++}
++
++bool AlloyExtensionWindow::IsMinimized() const {
++  return false;
++}
++
++bool AlloyExtensionWindow::IsFullscreen() const {
++  return false;
++}
++
++gfx::NativeWindow AlloyExtensionWindow::GetNativeWindow() const {
++  content::WebContents* contents = GetActiveTab();
++  return contents ? contents->GetTopLevelNativeWindow() : gfx::NativeWindow();
++}
++
++gfx::Rect AlloyExtensionWindow::GetRestoredBounds() const {
++  return GetBounds();
++}
++
++ui::mojom::WindowShowState AlloyExtensionWindow::GetRestoredState() const {
++  return ui::mojom::WindowShowState::kNormal;
++}
++
++gfx::Rect AlloyExtensionWindow::GetBounds() const {
++  content::WebContents* contents = GetActiveTab();
++  return contents ? contents->GetContainerBounds() : gfx::Rect();
++}
++
++bool AlloyExtensionWindow::IsVisible() const {
++  return active_tab_ && active_tab_->visible();
++}
++
++ui::ZOrderLevel AlloyExtensionWindow::GetZOrderLevel() const {
++  return ui::ZOrderLevel::kNormal;
++}
++
++void AlloyExtensionWindow::OnProfileWillBeDestroyed(Profile* profile) {
++  // Deletes |this|.
++  auto window = std::move(GetWindows()[profile]);
++  GetWindows().erase(profile);
++}
++
++void AlloyExtensionWindow::AddTab(content::WebContents* contents) {
++  tabs::TabInterface* tab = tabs::TabInterface::MaybeGetFromContents(contents);
++  auto* session_tab_helper =
++      sessions::SessionTabHelper::FromWebContents(contents);
++  if (!tab || !session_tab_helper || GetIndexOf(contents) >= 0) {
++    return;
++  }
++
++  session_tab_helper->SetWindowID(session_id_);
++  tabs_.push_back(std::make_unique<Tab>(this, contents, tab));
++
++  if (tabs_.size() == 1) {
++    extensions::WindowControllerList::GetInstance()->AddExtensionWindow(this);
++  }
++
++  // Set before notifying so that listeners never see a window without an active
++  // tab.
++  Tab* const added = tabs_.back().get();
++  const bool activate = !active_tab_;
++  if (activate) {
++    active_tab_ = added;
++  }
++  tab_list_->NotifyAdded(tab, GetTabCount() - 1);
++  if (activate) {
++    tab_list_->NotifyActive(tab);
++  }
++
++  if (!pending_opens_.empty()) {
++    // The initial navigation starts after this method returns.
++    base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
++        FROM_HERE,
++        base::BindOnce(&AlloyExtensionWindow::ResolvePendingOpen,
++                       weak_ptr_factory_.GetWeakPtr(), contents->GetWeakPtr()));
++  }
++}
++
++void AlloyExtensionWindow::RemoveTab(Tab* tab) {
++  auto it = std::ranges::find(tabs_, tab, &std::unique_ptr<Tab>::get);
++  if (it == tabs_.end()) {
++    return;
++  }
++
++  const size_t index = it - tabs_.begin();
++  std::unique_ptr<Tab> removed = std::move(*it);
++  tabs_.erase(it);
++
++  Tab* next = nullptr;
++  if (active_tab_ == tab) {
++    active_tab_ = nullptr;
++    // Prefer a tab that is already on screen, otherwise the neighbor.
++    for (const auto& candidate : tabs_) {
++      if (candidate->visible()) {
++        next = candidate.get();
++      }
++    }
++    if (!next && !tabs_.empty()) {
++      next = tabs_[std::min(index, tabs_.size() - 1)].get();
++    }
++    active_tab_ = next;
++  }
++
++  tab_list_->NotifyRemoved(removed->tab());
++  if (next) {
++    tab_list_->NotifyActive(next->tab());
++  }
++
++  if (tabs_.empty()) {
++    extensions::WindowControllerList::GetInstance()->RemoveExtensionWindow(
++        this);
++  }
++
++  // See comments in Tab::OnWillDetach.
++  removed->Detach();
++  base::SequencedTaskRunner::GetCurrentDefault()->DeleteSoon(
++      FROM_HERE, std::move(removed));
++}
++
++void AlloyExtensionWindow::SetActiveTab(Tab* tab) {
++  if (active_tab_ == tab ||
++      !std::ranges::contains(tabs_, tab, &std::unique_ptr<Tab>::get)) {
++    return;
++  }
++  active_tab_ = tab;
++  tab_list_->NotifyActive(tab->tab());
++}
++
++void AlloyExtensionWindow::OnTabVisibilityChanged(Tab* tab, bool visible) {
++  if (visible) {
++    if (!active_tab_ || !active_tab_->visible()) {
++      SetActiveTab(tab);
++    }
++    return;
++  }
++  if (tab != active_tab_) {
++    return;
++  }
++  // Another tab took over the screen. If no tab is visible then the whole
++  // window was hidden, and the active tab doesn't change.
++  for (const auto& candidate : tabs_) {
++    if (candidate.get() != tab && candidate->visible()) {
++      SetActiveTab(candidate.get());
++      return;
++    }
++  }
++}
++
++void AlloyExtensionWindow::ResolvePendingOpen(
++    base::WeakPtr<content::WebContents> contents) {
++  if (!contents || GetIndexOf(contents.get()) < 0) {
++    return;
++  }
++  // Only a tab that is really loading the requested URL is reported, so that an
++  // extension is never handed a tab that the user opened at the same time.
++  content::NavigationEntry* pending =
++      contents->GetController().GetPendingEntry();
++  const GURL url = pending ? pending->GetURL() : contents->GetVisibleURL();
++  auto it = std::ranges::find(pending_opens_, url, &PendingOpen::url);
++  if (it == pending_opens_.end()) {
++    return;
++  }
++  OpenTabCallback callback = std::move(it->callback);
++  pending_opens_.erase(it);
++  std::move(callback).Run(contents.get());
++}
++
++void AlloyExtensionWindow::OnPendingOpenTimeout(int id) {
++  auto it = std::ranges::find(pending_opens_, id, &PendingOpen::id);
++  if (it == pending_opens_.end()) {
++    return;
++  }
++  OpenTabCallback callback = std::move(it->callback);
++  pending_opens_.erase(it);
++  std::move(callback).Run(nullptr);
++}
++
++}  // namespace cef
+diff --git a/libcef/browser/chrome/extensions/alloy_extension_window.h b/libcef/browser/chrome/extensions/alloy_extension_window.h
+new file mode 100644
+--- /dev/null
++++ b/libcef/browser/chrome/extensions/alloy_extension_window.h
+@@ -0,0 +1,176 @@
++// Copyright 2026 The Chromium Embedded Framework Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef CEF_LIBCEF_BROWSER_CHROME_EXTENSIONS_ALLOY_EXTENSION_WINDOW_H_
++#define CEF_LIBCEF_BROWSER_CHROME_EXTENSIONS_ALLOY_EXTENSION_WINDOW_H_
++#pragma once
++
++#include <memory>
++#include <string>
++#include <vector>
++
++#include "base/functional/callback_forward.h"
++#include "base/memory/raw_ptr.h"
++#include "base/memory/weak_ptr.h"
++#include "base/scoped_observation.h"
++#include "cef/include/cef_values.h"
++#include "chrome/browser/extensions/window_controller.h"
++#include "chrome/browser/profiles/profile.h"
++#include "chrome/browser/profiles/profile_observer.h"
++#include "components/sessions/core/session_id.h"
++#include "ui/base/base_window.h"
++#include "url/gurl.h"
++
++class TabListInterface;
++
++namespace content {
++class WebContents;
++}
++
++namespace tabs {
++class TabInterface;
++}
++
++namespace cef {
++
++// Presents the Alloy style browsers of one profile to extensions as the tabs of
++// a single window. There is one instance per regular profile, and it only ever
++// contains browsers of that exact profile.
++//
++// A browser becomes a tab only if the client created it with a true
++// "extension_tab" value in |extra_info|. All other Alloy style browsers, and
++// all browsers of off-the-record profiles, are never listed.
++//
++// All methods must be called on the UI thread.
++class AlloyExtensionWindow : public extensions::WindowController,
++                             public ui::BaseWindow,
++                             public ProfileObserver {
++ public:
++  using OpenTabCallback = base::OnceCallback<void(content::WebContents*)>;
++
++  AlloyExtensionWindow(const AlloyExtensionWindow&) = delete;
++  AlloyExtensionWindow& operator=(const AlloyExtensionWindow&) = delete;
++  ~AlloyExtensionWindow() override;
++
++  // Returns nullptr if |profile| is nullptr or off-the-record.
++  static AlloyExtensionWindow* GetOrCreateForProfile(Profile* profile);
++
++  // Returns nullptr if |profile| has no window, or a window without tabs.
++  static AlloyExtensionWindow* GetForProfile(Profile* profile);
++
++  // Returns |controller| if it is an AlloyExtensionWindow, otherwise nullptr.
++  static AlloyExtensionWindow* From(extensions::WindowController* controller);
++
++  // Returns the window that lists |contents| as a tab, or nullptr.
++  static AlloyExtensionWindow* FromContents(content::WebContents* contents);
++
++  // Same as |tab->IsActivated()|, except that tabs listed by an
++  // AlloyExtensionWindow report the state tracked by that window.
++  static bool IsTabActive(tabs::TabInterface* tab);
++
++  // Lists |contents| as a tab if |extra_info| asks for it.
++  static void MaybeAddTab(content::WebContents* contents,
++                          CefRefPtr<CefDictionaryValue> extra_info);
++
++  // Called when the client focuses the browser that owns |contents|.
++  static void OnClientFocused(content::WebContents* contents);
++
++  TabListInterface* tab_list();
++
++  // Returns the index of |contents|, or -1.
++  int GetIndexOf(const content::WebContents* contents) const;
++
++  // Asks the client, via CefRequestHandler::OnOpenURLFromTab, to open |url| in
++  // a new tab. Returns false if the client doesn't handle the request.
++  // Otherwise |callback| will be executed asynchronously with the new tab, or
++  // with nullptr if it doesn't appear in time.
++  bool OpenTab(const GURL& url, bool foreground, OpenTabCallback callback);
++
++  // Asks the client, via CefRequestHandler::OnOpenURLFromTab with the
++  // CEF_WOD_SWITCH_TO_TAB disposition, to show |contents|. Returns false if the
++  // client doesn't handle the request.
++  bool RequestActivate(content::WebContents* contents);
++
++  // extensions::WindowController:
++  int GetWindowId() const override;
++  std::string GetWindowTypeText() const override;
++  void SetFullscreenMode(bool is_fullscreen,
++                         const GURL& extension_url) const override;
++  content::WebContents* GetActiveTab() const override;
++  int GetTabCount() const override;
++  content::WebContents* GetWebContentsAt(int i) const override;
++  bool IsVisibleToTabsAPIForExtension(
++      const extensions::Extension* extension,
++      bool include_dev_tools_windows) const override;
++  base::DictValue CreateWindowValueForExtension(
++      const extensions::Extension* extension,
++      PopulateTabBehavior populate_tab_behavior,
++      extensions::mojom::ContextType context) const override;
++  base::ListValue CreateTabList(
++      const extensions::Extension* extension,
++      extensions::mojom::ContextType context) const override;
++  bool OpenOptionsPage(const extensions::Extension* extension,
++                       const GURL& url,
++                       bool open_in_tab) override;
++
++  // ui::BaseWindow. The client owns the native window, so all methods that
++  // would change it do nothing.
++  bool IsActive() const override;
++  bool IsMaximized() const override;
++  bool IsMinimized() const override;
++  bool IsFullscreen() const override;
++  gfx::NativeWindow GetNativeWindow() const override;
++  gfx::Rect GetRestoredBounds() const override;
++  ui::mojom::WindowShowState GetRestoredState() const override;
++  gfx::Rect GetBounds() const override;
++  void Show() override {}
++  void Hide() override {}
++  bool IsVisible() const override;
++  void ShowInactive() override {}
++  void Close() override {}
++  void Activate() override {}
++  void Deactivate() override {}
++  void Maximize() override {}
++  void Minimize() override {}
++  void Restore() override {}
++  void SetBounds(const gfx::Rect& bounds) override {}
++  void FlashFrame(bool flash) override {}
++  ui::ZOrderLevel GetZOrderLevel() const override;
++  void SetZOrderLevel(ui::ZOrderLevel order) override {}
++
++  // ProfileObserver:
++  void OnProfileWillBeDestroyed(Profile* profile) override;
++
++ private:
++  class Tab;
++  class TabList;
++  struct PendingOpen;
++
++  explicit AlloyExtensionWindow(Profile* profile);
++
++  void AddTab(content::WebContents* contents);
++  void RemoveTab(Tab* tab);
++  void SetActiveTab(Tab* tab);
++  void OnTabVisibilityChanged(Tab* tab, bool visible);
++
++  void ResolvePendingOpen(base::WeakPtr<content::WebContents> contents);
++  void OnPendingOpenTimeout(int id);
++
++  const SessionID session_id_;
++
++  // In creation order.
++  std::vector<std::unique_ptr<Tab>> tabs_;
++  raw_ptr<Tab> active_tab_ = nullptr;
++
++  std::vector<PendingOpen> pending_opens_;
++  int next_pending_id_ = 0;
++
++  std::unique_ptr<TabList> tab_list_;
++  base::ScopedObservation<Profile, ProfileObserver> profile_observation_{this};
++  base::WeakPtrFactory<AlloyExtensionWindow> weak_ptr_factory_{this};
++};
++
++}  // namespace cef
++
++#endif  // CEF_LIBCEF_BROWSER_CHROME_EXTENSIONS_ALLOY_EXTENSION_WINDOW_H_

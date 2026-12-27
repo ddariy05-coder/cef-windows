@@ -1,0 +1,41 @@
+# Проверяет, что правки компилируются. Движок целиком не собирает, готовых файлов не выдаёт.
+name: Check
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+defaults:
+  run:
+    shell: bash
+env:
+  PLATFORM: windows64
+  CEF_VERSION: 158.0.7+g8900448+chromium-158.0.8127.108
+  CEF_CHECK: "true"
+jobs:
+  check:
+    runs-on: windows-2025
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      - run: bash scripts/cef-build.sh print-config
+      - run: bash scripts/cef-build.sh prepare
+      - id: objects
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash scripts/cef-build.sh find-objects
+      - if: steps.objects.outputs.run != ''
+        continue-on-error: true
+        uses: actions/download-artifact@v8
+        with:
+          name: ${{ steps.objects.outputs.name }}
+          path: ${{ runner.temp }}/cef-objects
+          run-id: ${{ steps.objects.outputs.run }}
+          github-token: ${{ github.token }}
+      - run: bash scripts/cef-build.sh fetch
+      - run: bash scripts/cef-build.sh check

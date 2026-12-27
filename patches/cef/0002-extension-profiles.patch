@@ -1,0 +1,355 @@
+diff --git a/BUILD.gn b/BUILD.gn
+--- a/BUILD.gn
++++ b/BUILD.gn
+@@ -613,6 +613,8 @@ source_set("libcef_static") {
+     "libcef/browser/chrome/extensions/chrome_extension_util.h",
+     "libcef/browser/chrome/extensions/chrome_mime_handler_view_guest_delegate_cef.cc",
+     "libcef/browser/chrome/extensions/chrome_mime_handler_view_guest_delegate_cef.h",
++    "libcef/browser/chrome/extensions/profile_extension_list.cc",
++    "libcef/browser/chrome/extensions/profile_extension_list.h",
+     "libcef/browser/chrome/views/browser_platform_delegate_chrome_child_window.cc",
+     "libcef/browser/chrome/views/browser_platform_delegate_chrome_child_window.h",
+     "libcef/browser/chrome/views/browser_platform_delegate_chrome_views.cc",
+diff --git a/libcef/browser/chrome/extensions/profile_extension_list.cc b/libcef/browser/chrome/extensions/profile_extension_list.cc
+new file mode 100644
+--- /dev/null
++++ b/libcef/browser/chrome/extensions/profile_extension_list.cc
+@@ -0,0 +1,220 @@
++// Copyright 2026 The Chromium Embedded Framework Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "cef/libcef/browser/chrome/extensions/profile_extension_list.h"
++
++#include <algorithm>
++#include <memory>
++#include <utility>
++#include <vector>
++
++#include "base/files/file_util.h"
++#include "base/functional/bind.h"
++#include "base/logging.h"
++#include "base/memory/ptr_util.h"
++#include "base/memory/scoped_refptr.h"
++#include "base/no_destructor.h"
++#include "base/threading/thread_restrictions.h"
++#include "base/values.h"
++#include "cef/libcef/browser/prefs/pref_names.h"
++#include "cef/libcef/browser/thread_util.h"
++#include "chrome/common/chrome_constants.h"
++#include "components/crx_file/id_util.h"
++#include "components/prefs/pref_service.h"
++#include "extensions/browser/extension_registrar.h"
++#include "extensions/browser/extension_registry.h"
++#include "extensions/browser/uninstall_reason.h"
++#include "extensions/browser/unloaded_extension_reason.h"
++#include "extensions/browser/unpacked_installer.h"
++#include "extensions/common/extension.h"
++#include "extensions/common/file_util.h"
++#include "extensions/common/mojom/manifest.mojom-shared.h"
++
++namespace cef {
++
++namespace {
++
++using ListMap = std::map<Profile*, std::unique_ptr<ProfileExtensionList>>;
++
++ListMap& GetLists() {
++  static base::NoDestructor<ListMap> lists;
++  return *lists;
++}
++
++// Only regular profiles that the client created for itself are supported. The
++// initial profile is shared by all off-the-record contexts, and is therefore
++// excluded along with them.
++bool SupportsExtensions(const Profile* profile) {
++  return profile && !profile->IsOffTheRecord() && profile->IsRegularProfile() &&
++         !profile->IsSystemProfile() && !profile->IsGuestSession() &&
++         profile->GetBaseName() !=
++             base::FilePath::FromASCII(chrome::kInitialProfile);
++}
++
++base::FilePath ResolvePath(const std::string& path) {
++  const base::FilePath file_path = base::FilePath::FromUTF8Unsafe(path);
++  if (!file_path.IsAbsolute()) {
++    return base::FilePath();
++  }
++  // Same as for extensions that are loaded from the command line.
++  base::ScopedAllowBlocking allow_blocking;
++  return base::MakeAbsoluteFilePath(file_path);
++}
++
++}  // namespace
++
++ProfileExtensionList::ProfileExtensionList(Profile* profile)
++    : profile_(profile) {
++  profile_observation_.Observe(profile);
++  pref_change_registrar_.Init(profile->GetPrefs());
++  pref_change_registrar_.Add(prefs::kProfileExtensions,
++                             base::BindRepeating(&ProfileExtensionList::Update,
++                                                 base::Unretained(this)));
++}
++
++ProfileExtensionList::~ProfileExtensionList() = default;
++
++// static
++void ProfileExtensionList::Start(Profile* profile) {
++  CEF_REQUIRE_UIT();
++  if (!SupportsExtensions(profile)) {
++    return;
++  }
++  auto& list = GetLists()[profile];
++  if (!list) {
++    list = base::WrapUnique(new ProfileExtensionList(profile));
++    list->Update();
++  }
++}
++
++// static
++bool ProfileExtensionList::IsAllowed(Profile* profile,
++                                     const extensions::Extension& extension) {
++  CEF_REQUIRE_UIT();
++  auto it = GetLists().find(profile);
++  if (it == GetLists().end()) {
++    return false;
++  }
++  return std::ranges::any_of(it->second->entries_, [&](const auto& item) {
++    const Entry& entry = item.second;
++    return entry.enabled && !entry.path.empty() &&
++           crx_file::id_util::MaybeNormalizePath(entry.path) ==
++               crx_file::id_util::MaybeNormalizePath(extension.path());
++  });
++}
++
++void ProfileExtensionList::OnProfileWillBeDestroyed(Profile* profile) {
++  // Deletes |this|.
++  auto list = std::move(GetLists()[profile]);
++  GetLists().erase(profile);
++}
++
++void ProfileExtensionList::Update() {
++  // Copied because loading an extension may modify preferences.
++  const base::DictValue wanted =
++      profile_->GetPrefs()->GetDict(prefs::kProfileExtensions).Clone();
++
++  std::vector<Entry> removed;
++  std::erase_if(entries_, [&](auto& item) {
++    if (wanted.contains(item.first)) {
++      return false;
++    }
++    item.second.enabled = false;
++    removed.push_back(std::move(item.second));
++    return true;
++  });
++
++  for (const auto [path, value] : wanted) {
++    // Anything other than true means disabled.
++    const bool enable = value.is_bool() && value.GetBool();
++    Entry& entry = entries_[path];
++    if (entry.enabled == enable) {
++      if (entry.path.empty()) {
++        entry.path = ResolvePath(path);
++      }
++      continue;
++    }
++    if (enable) {
++      entry.path = ResolvePath(path);
++      Load(entry);
++    } else {
++      Unload(entry);
++    }
++  }
++
++  // Last, so that moving an extension to a different directory is an update
++  // instead of a removal, provided that its manifest specifies a key.
++  for (Entry& entry : removed) {
++    Uninstall(entry);
++  }
++}
++
++void ProfileExtensionList::Load(Entry& entry) {
++  if (entry.path.empty()) {
++    LOG(ERROR) << "Extension directory does not exist";
++    return;
++  }
++  // Must be set first, see IsAllowed().
++  entry.enabled = true;
++  if (!extensions::UnpackedInstaller::Create(profile_)->LoadFromCommandLine(
++          entry.path, &entry.id, /*only_allow_apps=*/false)) {
++    LOG(ERROR) << "Failed to load an extension";
++    entry.enabled = false;
++  }
++}
++
++void ProfileExtensionList::Unload(Entry& entry) {
++  entry.enabled = false;
++  if (!entry.id.empty()) {
++    extensions::ExtensionRegistrar::Get(profile_)->RemoveExtension(
++        entry.id, extensions::UnloadedExtensionReason::DISABLE);
++  }
++}
++
++void ProfileExtensionList::Uninstall(Entry& entry) {
++  ResolveId(entry);
++  if (entry.id.empty()) {
++    LOG(ERROR) << "Data of a removed extension was not deleted";
++    return;
++  }
++
++  // The same extension may also be listed with a different path.
++  for (auto& [path, other] : entries_) {
++    ResolveId(other);
++    if (other.id == entry.id) {
++      return;
++    }
++  }
++
++  auto* registry = extensions::ExtensionRegistry::Get(profile_);
++  if (!registry->GetInstalledExtension(entry.id)) {
++    // Only installed extensions can be uninstalled. Listing the entry for the
++    // duration of this call passes the check in IsAllowed().
++    const std::string key = entry.path.AsUTF8Unsafe();
++    Load(entries_[key] = entry);
++    entries_.erase(key);
++  }
++  if (registry->GetInstalledExtension(entry.id)) {
++    extensions::ExtensionRegistrar::Get(profile_)->UninstallExtension(
++        entry.id, extensions::UNINSTALL_REASON_USER_INITIATED,
++        /*error=*/nullptr);
++  }
++}
++
++// static
++void ProfileExtensionList::ResolveId(Entry& entry) {
++  if (!entry.id.empty() || entry.path.empty()) {
++    return;
++  }
++  base::ScopedAllowBlocking allow_blocking;
++  std::u16string error;
++  auto extension = extensions::file_util::LoadExtension(
++      entry.path, extensions::mojom::ManifestLocation::kCommandLine,
++      extensions::Extension::NO_FLAGS, &error);
++  if (extension) {
++    entry.id = extension->id();
++  }
++}
++
++}  // namespace cef
+diff --git a/libcef/browser/chrome/extensions/profile_extension_list.h b/libcef/browser/chrome/extensions/profile_extension_list.h
+new file mode 100644
+--- /dev/null
++++ b/libcef/browser/chrome/extensions/profile_extension_list.h
+@@ -0,0 +1,88 @@
++// Copyright 2026 The Chromium Embedded Framework Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef CEF_LIBCEF_BROWSER_CHROME_EXTENSIONS_PROFILE_EXTENSION_LIST_H_
++#define CEF_LIBCEF_BROWSER_CHROME_EXTENSIONS_PROFILE_EXTENSION_LIST_H_
++#pragma once
++
++#include <map>
++#include <string>
++
++#include "base/files/file_path.h"
++#include "base/memory/raw_ptr.h"
++#include "base/scoped_observation.h"
++#include "chrome/browser/profiles/profile.h"
++#include "chrome/browser/profiles/profile_observer.h"
++#include "components/prefs/pref_change_registrar.h"
++
++namespace extensions {
++class Extension;
++}
++
++namespace cef {
++
++// Keeps the extensions of one profile in sync with the
++// cef::prefs::kProfileExtensions preference of that profile. The preference is
++// a dictionary that maps the absolute path of an unpacked extension to a
++// boolean:
++//   true    The extension is loaded.
++//   false   The extension is unloaded. Its data is kept.
++//   absent  If previously listed, the extension is unloaded and its data in
++//           this profile is deleted. The directory itself is never deleted, and
++//           must still exist when the entry is removed.
++// To load a newer version from the same directory set the entry to false,
++// replace the files, then set it to true.
++//
++// Changes are applied immediately. The preference is stored in the profile, so
++// extensions are also loaded when the profile is next opened. All methods must
++// be called on the UI thread.
++class ProfileExtensionList : public ProfileObserver {
++ public:
++  ProfileExtensionList(const ProfileExtensionList&) = delete;
++  ProfileExtensionList& operator=(const ProfileExtensionList&) = delete;
++  ~ProfileExtensionList() override;
++
++  // Start applying the preference of |profile|. Does nothing if extensions are
++  // not supported for |profile|.
++  static void Start(Profile* profile);
++
++  // Returns true only if |extension| is currently enabled by the preference of
++  // |profile|.
++  static bool IsAllowed(Profile* profile,
++                        const extensions::Extension& extension);
++
++  // ProfileObserver:
++  void OnProfileWillBeDestroyed(Profile* profile) override;
++
++ private:
++  struct Entry {
++    bool enabled = false;
++    // Absolute path without symbolic links, or empty if it doesn't exist.
++    base::FilePath path;
++    // Empty until known, see ResolveId().
++    std::string id;
++  };
++
++  explicit ProfileExtensionList(Profile* profile);
++
++  void Update();
++  void Load(Entry& entry);
++  void Unload(Entry& entry);
++  void Uninstall(Entry& entry);
++
++  // Reads the ID from the directory if it's still unknown.
++  static void ResolveId(Entry& entry);
++
++  const raw_ptr<Profile> profile_;
++
++  // Keyed by the path as specified by the client.
++  std::map<std::string, Entry> entries_;
++
++  PrefChangeRegistrar pref_change_registrar_;
++  base::ScopedObservation<Profile, ProfileObserver> profile_observation_{this};
++};
++
++}  // namespace cef
++
++#endif  // CEF_LIBCEF_BROWSER_CHROME_EXTENSIONS_PROFILE_EXTENSION_LIST_H_
+diff --git a/libcef/browser/prefs/browser_prefs.cc b/libcef/browser/prefs/browser_prefs.cc
+--- a/libcef/browser/prefs/browser_prefs.cc
++++ b/libcef/browser/prefs/browser_prefs.cc
+@@ -50,6 +50,7 @@ void RegisterLocalStatePrefs(PrefRegistrySimple* registry) {
+ void RegisterProfilePrefs(PrefRegistrySimple* registry) {
+   registry->RegisterBooleanPref(cef::prefs::kEnableStorageNotificationService,
+                                 true);
++  registry->RegisterDictionaryPref(cef::prefs::kProfileExtensions);
+ 
+   pref_registrar::RegisterCustomPrefs(CEF_PREFERENCES_TYPE_REQUEST_CONTEXT,
+                                       registry);
+diff --git a/libcef/browser/prefs/pref_names.h b/libcef/browser/prefs/pref_names.h
+--- a/libcef/browser/prefs/pref_names.h
++++ b/libcef/browser/prefs/pref_names.h
+@@ -13,6 +13,10 @@ namespace cef::prefs {
+ inline constexpr char kEnableStorageNotificationService[] =
+     "cef.storage_notification_service_enabled";
+ 
++// Dictionary of unpacked extension directories that are loaded in the profile.
++// See cef::ProfileExtensionList.
++inline constexpr char kProfileExtensions[] = "cef.profile_extensions";
++
+ }  // namespace cef::prefs
+ 
+ #endif  // CEF_LIBCEF_BROWSER_PREFS_PREF_NAMES_H_

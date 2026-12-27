@@ -182,12 +182,21 @@ unpack_chunked() {
   fi
 }
 
+# Для проверки компиляции годятся куски, собранные с другими правками: Ninja сам пересоберёт изменённое.
+objects_key() {
+  if [[ "${CEF_CHECK:-false}" == true ]]; then
+    grep -v '^patch '
+  else
+    cat
+  fi
+}
+
 restore_objects() {
   if [[ ! -f "$OBJECTS_DIR/SHA256SUMS" ]]; then
     echo "No cached object files from prior build on branch $CEF_BRANCH; performing full build."
     return 1
   fi
-  if [[ "$(cat "$OBJECTS_DIR/toolchain.txt")" != "$(toolchain_key)" ]]; then
+  if [[ "$(objects_key < "$OBJECTS_DIR/toolchain.txt")" != "$(toolchain_key | objects_key)" ]]; then
     echo "::warning::Toolchain changed since cached object snapshot; performing clean build."
     diff "$OBJECTS_DIR/toolchain.txt" <(toolchain_key) || true
     rm -rf "$OBJECTS_DIR"
@@ -385,6 +394,22 @@ build() {
   fi
 }
 
+# Компилирует только исходники из наших правок. Ничего не связывает и не сохраняет.
+check() {
+  export DEPOT_TOOLS_UPDATE=0
+  local file targets=()
+  while read -r file; do
+    targets+=("../../$file^")
+  done < <(
+    sed -n 's|^+++ b/\(.*\.cc\)$|\1|p' "$ROOT"/patches/chromium/*.patch | grep -v mac
+    sed -n 's|^+++ b/\(.*\.cc\)$|cef/\1|p' "$ROOT"/patches/cef/*.patch
+  )
+  (( ${#targets[@]} > 0 )) || fail "No patched sources found."
+  printf '%s\n' "${targets[@]}"
+  NINJA_STATUS="[%p %f/%t %e] " "$NINJA" -C "$OUT" -k 0 -j "$(platform_cpus)" "${targets[@]}"
+  echo "Compiled ${#targets[@]} patched source file(s)."
+}
+
 distrib() {
   export DEPOT_TOOLS_UPDATE=0
   local out="$WORK/distrib"
@@ -494,7 +519,7 @@ run_stage() {
 
 stage="${1:-}"
 case "$stage" in
-  print-config | prepare | find-objects | fetch | restore | build | check-codecs | distrib | save | save-objects | drop-objects)
+  print-config | prepare | find-objects | fetch | restore | build | check | check-codecs | distrib | save | save-objects | drop-objects)
     load_version
     load_platform
     run_stage "$(echo "$stage" | tr - _)"
@@ -503,7 +528,7 @@ case "$stage" in
     drop_artifacts "${2:-}"
     ;;
   *)
-    echo "usage: $0 <print-config|prepare|find-objects|fetch|restore|build|check-codecs|distrib|save|save-objects|drop-objects|drop-artifacts>" >&2
+    echo "usage: $0 <print-config|prepare|find-objects|fetch|restore|build|check|check-codecs|distrib|save|save-objects|drop-objects|drop-artifacts>" >&2
     exit 2
     ;;
 esac
