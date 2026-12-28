@@ -12,7 +12,7 @@ Builds the [Chromium Embedded Framework](https://github.com/chromiumembedded/cef
 
 The patches in `patches/chromium-after-cef` change the same files as CEF's own patches and are applied after them.
 
-Actions → Check compiles only the patched files.
+Actions → Check compiles only the patched files, and the Chromium files that `enable_playready=true` adds.
 
 Started by hand: Actions → Build. The build is a chain of jobs, because one job may run for six hours at most. The result is the artifact `cef-distrib-<platform>` with its SHA-256.
 

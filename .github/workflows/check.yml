@@ -12,6 +12,7 @@ env:
   PLATFORM: windows64
   CEF_VERSION: 158.0.7+g8900448+chromium-158.0.8127.108
   CEF_CHECK: "true"
+  GN_DEFINES_EXTRA: enable_playready=true
 jobs:
   check:
     runs-on: windows-2025
@@ -39,3 +40,5 @@ jobs:
           github-token: ${{ github.token }}
       - run: bash scripts/cef-build.sh fetch
       - run: bash scripts/cef-build.sh check
+      - if: success() || failure()
+        run: bash scripts/cef-build.sh check-playready

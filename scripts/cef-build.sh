@@ -182,10 +182,10 @@ unpack_chunked() {
   fi
 }
 
-# Для проверки компиляции годятся куски, собранные с другими правками: Ninja сам пересоберёт изменённое.
+# Для проверки компиляции годятся куски, собранные с другими правками и настройками: Ninja сам пересоберёт изменённое.
 objects_key() {
   if [[ "${CEF_CHECK:-false}" == true ]]; then
-    grep -v '^patch '
+    grep -vE '^(patch|gn_defines) '
   else
     cat
   fi
@@ -345,6 +345,9 @@ fetch() {
   cat "$OUT/args.gn"
   grep -q 'proprietary_codecs *= *true' "$OUT/args.gn" || fail "args.gn missing proprietary_codecs = true"
   grep -q 'ffmpeg_branding *= *"Chromium"' "$OUT/args.gn" || fail "args.gn missing ffmpeg_branding = \"Chromium\""
+  if [[ "${GN_DEFINES_EXTRA:-}" == *enable_playready=true* ]]; then
+    grep -q 'enable_playready *= *true' "$OUT/args.gn" || fail "args.gn missing enable_playready = true"
+  fi
   check_configured_codecs
 
   if [[ "$reused_objects" == true ]]; then
@@ -406,10 +409,23 @@ check() {
     sed -n 's|^+++ b/\(.*\.cc\)$|\1|p' "$ROOT"/patches/chromium/*.patch "$ROOT"/patches/chromium-after-cef/*.patch | grep -v mac
     sed -n 's|^+++ b/\(.*\.cc\)$|cef/\1|p' "$ROOT"/patches/cef/*.patch
   )
-  (( ${#targets[@]} > 0 )) || fail "No patched sources found."
-  printf '%s\n' "${targets[@]}"
-  NINJA_STATUS="[%p %f/%t %e] " "$NINJA" -C "$OUT" -k 0 -j "$(platform_cpus)" "${targets[@]}"
-  echo "Compiled ${#targets[@]} patched source file(s)."
+  compile_only "${targets[@]}"
+}
+
+compile_only() {
+  (( $# > 0 )) || fail "No patched sources found."
+  printf '%s\n' "$@"
+  NINJA_STATUS="[%p %f/%t %e] " "$NINJA" -C "$OUT" -k 0 -j "$(platform_cpus)" "$@"
+  echo "Compiled $# source file(s)."
+}
+
+# Все исходники Chromium, которые меняет enable_playready.
+check_playready() {
+  export DEPOT_TOOLS_UPDATE=0
+  compile_only \
+    ../../components/cdm/renderer/playready_key_system_info.cc^ \
+    ../../components/cdm/renderer/key_system_support_update.cc^ \
+    ../../chrome/common/media/cdm_registration.cc^
 }
 
 distrib() {
@@ -521,7 +537,7 @@ run_stage() {
 
 stage="${1:-}"
 case "$stage" in
-  print-config | prepare | find-objects | fetch | restore | build | check | check-codecs | distrib | save | save-objects | drop-objects)
+  print-config | prepare | find-objects | fetch | restore | build | check | check-playready | check-codecs | distrib | save | save-objects | drop-objects)
     load_version
     load_platform
     run_stage "$(echo "$stage" | tr - _)"
@@ -530,7 +546,7 @@ case "$stage" in
     drop_artifacts "${2:-}"
     ;;
   *)
-    echo "usage: $0 <print-config|prepare|find-objects|fetch|restore|build|check|check-codecs|distrib|save|save-objects|drop-objects|drop-artifacts>" >&2
+    echo "usage: $0 <print-config|prepare|find-objects|fetch|restore|build|check|check-playready|check-codecs|distrib|save|save-objects|drop-objects|drop-artifacts>" >&2
     exit 2
     ;;
 esac
