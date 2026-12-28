@@ -1,0 +1,211 @@
+diff --git a/BUILD.gn b/BUILD.gn
+--- a/BUILD.gn
++++ b/BUILD.gn
+@@ -633,6 +633,8 @@ source_set("libcef_static") {
+     "libcef/browser/chrome/views/toolbar_view_impl.h",
+     "libcef/browser/chrome/views/toolbar_view_view.cc",
+     "libcef/browser/chrome/views/toolbar_view_view.h",
++    "libcef/browser/client_key_provider.cc",
++    "libcef/browser/client_key_provider.h",
+     "libcef/browser/component_updater_impl.cc",
+     "libcef/browser/component_updater_impl.h",
+     "libcef/browser/context.cc",
+@@ -1008,6 +1010,8 @@ source_set("libcef_static") {
+     "//components/media_router/common/mojom:media_router",
+     "//components/navigation_interception",
+     "//components/network_session_configurator/common",
++    "//components/os_crypt/async/browser:key_provider_interface",
++    "//components/os_crypt/async/common",
+     "//components/pdf/browser",
+     "//components/pdf/renderer",
+     "//components/plugins/renderer",
+diff --git a/libcef/browser/client_key_provider.cc b/libcef/browser/client_key_provider.cc
+new file mode 100644
+--- /dev/null
++++ b/libcef/browser/client_key_provider.cc
+@@ -0,0 +1,160 @@
++// Copyright 2026 The Chromium Embedded Framework Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "cef/libcef/browser/client_key_provider.h"
++
++#include <stddef.h>
++#include <stdint.h>
++
++#include <algorithm>
++#include <array>
++#include <optional>
++#include <utility>
++
++#include "base/compiler_specific.h"
++#include "base/containers/span.h"
++#include "base/no_destructor.h"
++#include "base/synchronization/lock.h"
++#include "base/task/bind_post_task.h"
++#include "base/thread_annotations.h"
++#include "cef/include/internal/cef_export.h"
++#include "components/os_crypt/async/common/algorithm.mojom.h"
++#include "components/os_crypt/async/common/encryptor.h"
++
++namespace cef {
++
++namespace {
++
++using os_crypt_async::Encryptor;
++using os_crypt_async::KeyProvider;
++
++// Must not be a prefix of the tags that other providers use ("v10", "v11",
++// "v20"), or the other way around.
++constexpr char kKeyTag[] = "ck1";
++
++using KeyBytes = std::array<uint8_t, Encryptor::Key::kAES256GCMKeySize>;
++
++struct State {
++  base::Lock lock;
++  // The client supplies a key, now or later.
++  bool enabled GUARDED_BY(lock) = false;
++  bool created GUARDED_BY(lock) = false;
++  bool supplied GUARDED_BY(lock) = false;
++  std::optional<KeyBytes> key GUARDED_BY(lock);
++  KeyProvider::KeyCallback pending GUARDED_BY(lock);
++};
++
++State& GetState() {
++  static base::NoDestructor<State> state;
++  return *state;
++}
++
++void Wipe(KeyBytes& bytes) {
++  // Volatile, so that the compiler doesn't remove the writes.
++  for (volatile uint8_t& byte : bytes) {
++    byte = 0;
++  }
++}
++
++void Run(KeyProvider::KeyCallback callback, KeyBytes bytes) {
++  std::move(callback).Run(
++      kKeyTag,
++      Encryptor::Key(bytes, os_crypt_async::mojom::Algorithm::kAES256GCM));
++  Wipe(bytes);
++}
++
++class ClientKeyProvider : public KeyProvider {
++ public:
++  ClientKeyProvider() = default;
++
++  // KeyProvider:
++  void GetKey(KeyCallback callback) override {
++    State& state = GetState();
++    std::optional<KeyBytes> bytes;
++    {
++      base::AutoLock auto_lock(state.lock);
++      if (!state.key) {
++        // cef_set_client_data_key can be called on any thread.
++        state.pending =
++            base::BindPostTaskToCurrentDefault(std::move(callback));
++        return;
++      }
++      bytes = state.key;
++      Wipe(*state.key);
++      state.key.reset();
++    }
++    Run(std::move(callback), *bytes);
++    Wipe(*bytes);
++  }
++
++  bool UseForEncryption() override { return true; }
++};
++
++}  // namespace
++
++std::unique_ptr<KeyProvider> CreateClientKeyProvider() {
++  State& state = GetState();
++  base::AutoLock auto_lock(state.lock);
++  state.created = true;
++  if (!state.enabled) {
++    return nullptr;
++  }
++  return std::make_unique<ClientKeyProvider>();
++}
++
++}  // namespace cef
++
++extern "C" {
++
++// Sets the AES-256-GCM key that is used to encrypt cookies and other data that
++// Chromium protects with OSCryptAsync. |key| must point to 32 bytes, which are
++// copied. Must be called before cef_initialize.
++//
++// If the key is not known yet then call this function with a |size| of 0 before
++// cef_initialize, and again with the key later. Until then everything that
++// needs encryption, including cookies, waits.
++//
++// Data that was encrypted with the default key of the platform can still be
++// read, and is encrypted with |key| when it is written again.
++//
++// Returns 1 on success. Returns 0 if the key was already set, if the size is
++// wrong, or if this function was not called before cef_initialize.
++CEF_EXPORT int cef_set_client_data_key(const void* key, size_t size);
++
++}  // extern "C"
++
++CEF_EXPORT int cef_set_client_data_key(const void* key, size_t size) {
++  cef::State& state = cef::GetState();
++  cef::KeyBytes bytes;
++  os_crypt_async::KeyProvider::KeyCallback pending;
++  {
++    base::AutoLock auto_lock(state.lock);
++    if (state.supplied || (state.created && !state.enabled)) {
++      return 0;
++    }
++    if (size == 0) {
++      state.enabled = true;
++      return 1;
++    }
++    if (!key || size != bytes.size()) {
++      return 0;
++    }
++    // SAFETY: The caller guarantees that |key| points to |size| bytes.
++    std::ranges::copy(
++        UNSAFE_BUFFERS(base::span(static_cast<const uint8_t*>(key), size)),
++        bytes.begin());
++    state.enabled = true;
++    state.supplied = true;
++    if (state.pending) {
++      pending = std::move(state.pending);
++    } else {
++      state.key = bytes;
++    }
++  }
++  if (pending) {
++    cef::Run(std::move(pending), bytes);
++  }
++  cef::Wipe(bytes);
++  return 1;
++}
+diff --git a/libcef/browser/client_key_provider.h b/libcef/browser/client_key_provider.h
+new file mode 100644
+--- /dev/null
++++ b/libcef/browser/client_key_provider.h
+@@ -0,0 +1,20 @@
++// Copyright 2026 The Chromium Embedded Framework Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef CEF_LIBCEF_BROWSER_CLIENT_KEY_PROVIDER_H_
++#define CEF_LIBCEF_BROWSER_CLIENT_KEY_PROVIDER_H_
++
++#include <memory>
++
++#include "components/os_crypt/async/browser/key_provider.h"
++
++namespace cef {
++
++// Returns the provider of the key passed to cef_set_client_data_key, or nullptr
++// if the client doesn't supply one.
++std::unique_ptr<os_crypt_async::KeyProvider> CreateClientKeyProvider();
++
++}  // namespace cef
++
++#endif  // CEF_LIBCEF_BROWSER_CLIENT_KEY_PROVIDER_H_

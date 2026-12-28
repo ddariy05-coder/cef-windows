@@ -8,6 +8,7 @@ Builds the [Chromium Embedded Framework](https://github.com/chromiumembedded/cef
 - `extension-profiles`: each profile loads only the unpacked extensions listed in its `cef.profile_extensions` preference.
 - `extension-lockdown`: extensions that are not listed for the profile are never loaded. Off-the-record contexts have no extensions.
 - `extension-sites`: the `cef.profile_extension_blocked_hosts` preference lists hosts that an extension can't access in this profile.
+- `client-data-key`: the application can supply the key that encrypts cookies with `cef_set_client_data_key`. Existing cookies stay readable.
 
 The patches in `patches/chromium-after-cef` change the same files as CEF's own patches and are applied after them.
 

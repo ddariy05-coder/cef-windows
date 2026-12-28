@@ -75,7 +75,7 @@ new file mode 100644
 +    return base::FilePath();
 +  }
 +  // Same as for extensions that are loaded from the command line.
-+  base::ScopedAllowBlocking allow_blocking;
++  base::ScopedAllowBlockingForTesting allow_blocking;
 +  return base::MakeAbsoluteFilePath(file_path);
 +}
 +
@@ -224,7 +224,7 @@ new file mode 100644
 +  if (!entry.id.empty() || entry.path.empty()) {
 +    return;
 +  }
-+  base::ScopedAllowBlocking allow_blocking;
++  base::ScopedAllowBlockingForTesting allow_blocking;
 +  std::u16string error;
 +  auto extension = extensions::file_util::LoadExtension(
 +      entry.path, extensions::mojom::ManifestLocation::kCommandLine,

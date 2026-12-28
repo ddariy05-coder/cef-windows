@@ -48,7 +48,7 @@ diff --git a/libcef/browser/chrome/extensions/alloy_extension_window.cc b/libcef
 new file mode 100644
 --- /dev/null
 +++ b/libcef/browser/chrome/extensions/alloy_extension_window.cc
-@@ -0,0 +1,715 @@
+@@ -0,0 +1,716 @@
 +// Copyright 2026 The Chromium Embedded Framework Authors. All rights reserved.
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
@@ -70,6 +70,7 @@ new file mode 100644
 +#include "base/task/sequenced_task_runner.h"
 +#include "base/time/time.h"
 +#include "cef/include/cef_client.h"
++#include "cef/include/cef_values.h"
 +#include "cef/libcef/browser/alloy/alloy_browser_host_impl.h"
 +#include "cef/libcef/browser/thread_util.h"
 +#include "chrome/browser/extensions/extension_tab_util.h"
@@ -768,7 +769,7 @@ diff --git a/libcef/browser/chrome/extensions/alloy_extension_window.h b/libcef/
 new file mode 100644
 --- /dev/null
 +++ b/libcef/browser/chrome/extensions/alloy_extension_window.h
-@@ -0,0 +1,176 @@
+@@ -0,0 +1,178 @@
 +// Copyright 2026 The Chromium Embedded Framework Authors. All rights reserved.
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
@@ -783,9 +784,9 @@ new file mode 100644
 +
 +#include "base/functional/callback_forward.h"
 +#include "base/memory/raw_ptr.h"
++#include "base/memory/scoped_refptr.h"
 +#include "base/memory/weak_ptr.h"
 +#include "base/scoped_observation.h"
-+#include "cef/include/cef_values.h"
 +#include "chrome/browser/extensions/window_controller.h"
 +#include "chrome/browser/profiles/profile.h"
 +#include "chrome/browser/profiles/profile_observer.h"
@@ -793,6 +794,8 @@ new file mode 100644
 +#include "ui/base/base_window.h"
 +#include "url/gurl.h"
 +
++// Chrome targets include this file and can't include the CEF API headers.
++class CefDictionaryValue;
 +class TabListInterface;
 +
 +namespace content {
@@ -842,7 +845,7 @@ new file mode 100644
 +
 +  // Lists |contents| as a tab if |extra_info| asks for it.
 +  static void MaybeAddTab(content::WebContents* contents,
-+                          CefRefPtr<CefDictionaryValue> extra_info);
++                          scoped_refptr<CefDictionaryValue> extra_info);
 +
 +  // Called when the client focuses the browser that owns |contents|.
 +  static void OnClientFocused(content::WebContents* contents);
